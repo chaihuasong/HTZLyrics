@@ -119,6 +119,11 @@ public class ManyLyricsView extends AbstractLrcView {
 
     private boolean mIsTopMode = true;
     private boolean mTopAnchorInitialized = false;
+    /**
+     * 暂停时用户翻阅歌词后，保持当前查看位置，不要滚回播放行。
+     * 再次播放时再回到当前句。
+     */
+    private boolean mHoldUserOffset = false;
 
     /**
      * 颜色渐变梯度
@@ -186,9 +191,23 @@ public class ManyLyricsView extends AbstractLrcView {
                     if (mScroller.computeScrollOffset()) {
                         // 发送还原
                         mHandler.sendEmptyMessageDelayed(RESETLRCVIEW, mResetDuration);
-                    } else {
+                    } else if (getLrcPlayerStatus() != LRCPLAYERSTATUS_PLAY) {
+                        // 没在播放：用户只是在翻看字幕，停在当前看到的位置。
+                        // 同时退出顶部模式，否则下一帧会从第一行重新画。
                         mIsTouchIntercept = false;
                         mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
+                        if (mTopAnchorInitialized) {
+                            mIsTopMode = false;
+                        }
+                        mHoldUserOffset = true;
+                        invalidateView();
+                    } else {
+                        mHoldUserOffset = false;
+                        mIsTouchIntercept = false;
+                        mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
+                        if (mTopAnchorInitialized) {
+                            mIsTopMode = false;
+                        }
                         int lyricsLineNum = getLyricsLineNum();
                         int deltaY = getLineAtHeightY(lyricsLineNum) - mScroller.getFinalY();
                         mScroller.startScroll(0, mScroller.getFinalY(), 0, deltaY, mDuration);
@@ -759,11 +778,25 @@ public class ManyLyricsView extends AbstractLrcView {
         Log.d("ManyLyricsView", "play called: progress=" + playProgress
                 + ", mIsTopMode=" + mIsTopMode + ", attached=" + isAttachedToWindow()
                 + ", visibility=" + getVisibility() + ", width=" + getWidth() + ", height=" + getHeight());
+        boolean holdUserOffset = mHoldUserOffset;
+        mHoldUserOffset = false;
         // 顶部锚点未就绪时不强制退出顶部模式，避免首帧布局切换导致跳变
         if (mTopAnchorInitialized) {
             mIsTopMode = false;
         }
         super.play(playProgress);
+        // 暂停时翻到的位置，恢复播放后回到当前句
+        if (holdUserOffset && !mIsTouchIntercept && mTouchEventStatus == TOUCHEVENTSTATUS_INIT) {
+            int line = Math.max(0, getLyricsLineNum());
+            startLineScroll(getLineAtHeightY(line), mDuration, line, line);
+        }
+    }
+
+    @Override
+    public void seekto(int playProgress) {
+        // 用户主动跳转（点歌词、拖进度）时跟着走，不再停在翻阅位置
+        mHoldUserOffset = false;
+        super.seekto(playProgress);
     }
 
     /**
@@ -772,7 +805,8 @@ public class ManyLyricsView extends AbstractLrcView {
      * @param playProgress
      */
     private void updateManyLrcView(long playProgress) {
-        if (mIsTouchIntercept) return;
+        // 暂停翻阅中不跟随进度把画面拉走；正在触摸时同样保持原位
+        if (mIsTouchIntercept || mHoldUserOffset) return;
         // 获取数据
         LyricsReader lyricsReader = getLyricsReader();
         TreeMap<Integer, LyricsLineInfo> lrcLineInfos = getLrcLineInfos();
@@ -1297,6 +1331,8 @@ public class ManyLyricsView extends AbstractLrcView {
         mOffsetY = 0;
         mCentreY = 0;
         mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
+        mHoldUserOffset = false;
+        mHandler.removeMessages(RESETLRCVIEW);
         setLyricsLineNum(0);
         mIsTopMode = true;  // ★ 开场启用顶部模式
         mTopAnchorInitialized = false;
