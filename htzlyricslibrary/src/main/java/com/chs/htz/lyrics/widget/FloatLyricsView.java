@@ -147,38 +147,40 @@ public class FloatLyricsView extends AbstractLrcView {
         float textX = 0;
         // 当前歌词行的y坐标
         float textY = 0;
-        float topPadding = (getHeight() - spaceLineHeight - 2 * LyricsUtils.getTextHeight(paint)) / 2;
+        float textHeight = LyricsUtils.getTextHeight(paint);
+        // 是否有下一句要画（双行显示）。没有下一句时，当前句要垂直居中。
+        boolean hasNextLine = splitLyricsLineNum > 0 && splitLyricsLineNum < splitLyricsLineInfos.size();
         if (mOrientation == ORIENTATION_LEFT) {
             textX = paddingLeftOrRight;
         } else {
             textX = (getWidth() - curLrcTextWidth) / 2;
         }
-        textY = topPadding + LyricsUtils.getTextHeight(paint);
-        //android.util.Log.d("huasong", "curLyrics:" + curLyrics + " splitLyricsRealLineNum:" + splitLyricsRealLineNum + " size:" + splitLyricsLineInfos.size() + " splitLyricsLineNum:" + splitLyricsLineNum);
-        if (splitLyricsLineNum > 0) {
-            float nextLrcTextY = textY + spaceLineHeight + LyricsUtils.getTextHeight(paint);
+        if (hasNextLine) {
+            // 双行：当前句在上、下一句在下，整体垂直居中
+            float topPadding = (getHeight() - spaceLineHeight - 2 * textHeight) / 2;
+            textY = topPadding + textHeight;
+            float nextLrcTextY = textY + spaceLineHeight + textHeight;
 
             // 画下一句的歌词，该下一句还在该行的分割集合里面
-            if (splitLyricsLineNum < splitLyricsLineInfos.size()) {
-                LyricsLineInfo nextLineInfo = splitLyricsLineInfos.get(splitLyricsLineNum);
-                if (nextLineInfo != null) {
-                    String lrcRightText = nextLineInfo.getLineLyrics();
-                    float lrcRightTextWidth = LyricsUtils.getTextWidth(paint, lrcRightText);
-                    float textRightX = 0;
+            LyricsLineInfo nextLineInfo = splitLyricsLineInfos.get(splitLyricsLineNum);
+            if (nextLineInfo != null) {
+                String lrcRightText = nextLineInfo.getLineLyrics();
+                float lrcRightTextWidth = LyricsUtils.getTextWidth(paint, lrcRightText);
+                float textRightX;
 
-                    if (mOrientation == ORIENTATION_LEFT) {
-                        textRightX = getWidth() - lrcRightTextWidth - paddingLeftOrRight;
-                    } else {
-                        textRightX = (getWidth() - lrcRightTextWidth) / 2;
-                    }
-
-                    //android.util.Log.d("huasong", "lrcRightText:" + lrcRightText + " textY:" + textY + " nextLrcTextY:" + nextLrcTextY);
-
-                    LyricsUtils.drawOutline(canvas, paintOutline, lrcRightText, textRightX, nextLrcTextY);
-                    LyricsUtils.drawText(canvas, paintHL, paintHLColors, lrcRightText, textRightX,
-                            nextLrcTextY);
+                if (mOrientation == ORIENTATION_LEFT) {
+                    textRightX = getWidth() - lrcRightTextWidth - paddingLeftOrRight;
+                } else {
+                    textRightX = (getWidth() - lrcRightTextWidth) / 2;
                 }
+
+                LyricsUtils.drawOutline(canvas, paintOutline, lrcRightText, textRightX, nextLrcTextY);
+                LyricsUtils.drawText(canvas, paintHL, paintHLColors, lrcRightText, textRightX,
+                        nextLrcTextY);
             }
+        } else {
+            // 只有一行字幕：垂直居中，与默认“无字幕”文本的位置保持一致
+            textY = (getHeight() + textHeight) / 2;
         }
         //画歌词
         LyricsUtils.drawOutline(canvas, paintOutline, curLyrics, textX, textY);

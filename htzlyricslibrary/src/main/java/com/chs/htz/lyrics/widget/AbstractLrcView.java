@@ -13,6 +13,7 @@ import android.os.Message;
 import android.os.Process;
 import android.os.SystemClock;
 import android.util.AttributeSet;
+import android.util.Log;
 import android.view.View;
 
 import com.chs.htz.lyrics.LyricsReader;
@@ -465,7 +466,11 @@ public abstract class AbstractLrcView extends View {
                 if (ctx != null) {
                     synchronized (lock) {
                         if (mLrcPlayerStatus == LRCPLAYERSTATUS_PLAY && mLyricsReader != null) {
-                            invalidateView();
+                            try {
+                                invalidateView();
+                            } catch (RuntimeException e) {
+                                Log.e("AbstractLrcView", "invalidateView failed", e);
+                            }
                             long endTime = SystemClock.elapsedRealtime();
                             long updateTime = (endTime - mPlayerStartTime) - mPlayerSpendTime;
                             mPlayerSpendTime = (endTime - mPlayerStartTime);
@@ -489,7 +494,12 @@ public abstract class AbstractLrcView extends View {
                 if (context != null) {
                     synchronized (lock) {
                         if (mLyricsReader != null) {
-                            updateView(getUpdateTime());
+                            try {
+                                updateView(getUpdateTime());
+                            } catch (RuntimeException e) {
+                                // 一次计算失败不能把刷新链打断，否则播放还在走，字幕会永远停住
+                                Log.e("AbstractLrcView", "updateView failed", e);
+                            }
                             if (mLrcPlayerStatus == LRCPLAYERSTATUS_PLAY) {
                                 mUIHandler.sendEmptyMessage(0);
                             } else if (mLrcPlayerStatus == LRCPLAYERSTATUS_SEEKTO) {
@@ -902,7 +912,7 @@ public abstract class AbstractLrcView extends View {
         }
     }
 
-    private long getUpdateTime() {
+    protected long getUpdateTime() {
         if (mLrcPlayerStatus == LRCPLAYERSTATUS_PLAY) {
             return mCurPlayingTime + (long) ((SystemClock.elapsedRealtime() - mPlayerStartTime) * getSafeSpeed());
         }
@@ -918,9 +928,16 @@ public abstract class AbstractLrcView extends View {
             if (mLrcPlayerStatus == LRCPLAYERSTATUS_PLAY) {
                 long currentProgress = getUpdateTime();
                 long drift = progress - currentProgress;
-                if (Math.abs(drift) < 300) {
-                    return;
+                if (Math.abs(drift) >= 300) {
+                    this.mCurPlayingTime = progress;
+                    mPlayerStartTime = SystemClock.elapsedRealtime();
+                    mPlayerSpendTime = 0;
                 }
+                // 刷新链一旦断掉，播放进度还在走，字幕会停在最后一帧。进度回调把链拉起来。
+                if (!isRefreshLoopScheduledLocked()) {
+                    mWorkerHandler.sendEmptyMessage(0);
+                }
+                return;
             }
             this.mCurPlayingTime = progress;
             mPlayerStartTime = SystemClock.elapsedRealtime();
@@ -944,7 +961,8 @@ public abstract class AbstractLrcView extends View {
      */
     public void play(int playProgress) {
         synchronized (lock) {
-            if (mLrcPlayerStatus == LRCPLAYERSTATUS_PLAY) {
+            // 已经在播且刷新链还在，小漂移直接忽略。链断了必须重拉，否则字幕不再动。
+            if (mLrcPlayerStatus == LRCPLAYERSTATUS_PLAY && isRefreshLoopScheduledLocked()) {
                 long drift = playProgress - getUpdateTime();
                 if (Math.abs(drift) < 300) {
                     return;
@@ -956,6 +974,22 @@ public abstract class AbstractLrcView extends View {
             mPlayerStartTime = SystemClock.elapsedRealtime();
             mPlayerSpendTime = 0;
             mWorkerHandler.sendEmptyMessageDelayed(0, 0);
+        }
+    }
+
+    private boolean isRefreshLoopScheduledLocked() {
+        return (mWorkerHandler != null && mWorkerHandler.hasMessages(0))
+                || (mUIHandler != null && mUIHandler.hasMessages(0));
+    }
+
+    /**
+     * 在持锁状态下按当前播放时间刷新一行。给手动滑动结束后的回位用，避免和刷新线程同时改行号。
+     */
+    protected void updateViewLocked() {
+        synchronized (lock) {
+            if (mLyricsReader != null) {
+                updateView(getUpdateTime());
+            }
         }
     }
 

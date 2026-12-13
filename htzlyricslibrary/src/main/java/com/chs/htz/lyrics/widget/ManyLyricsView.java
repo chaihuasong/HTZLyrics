@@ -3,14 +3,11 @@ package com.chs.htz.lyrics.widget;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.LinearGradient;
 import android.graphics.Paint;
-import android.graphics.Path;
-import android.graphics.Rect;
-import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Message;
+import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.util.DisplayMetrics;
 import android.util.Log;
@@ -59,7 +56,7 @@ public class ManyLyricsView extends AbstractLrcView {
     /**
      * 触摸状态
      */
-    private int mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
+    private volatile int mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
 
     /////////////////////////////////////////////////
     /**
@@ -80,15 +77,7 @@ public class ManyLyricsView extends AbstractLrcView {
      * 绘画播放按钮
      */
     private Paint mPaintPlay;
-    /**
-     * 播放按钮区域
-     */
-    private Rect mPlayBtnRect;
 
-    /**
-     * 是否在播放按钮区域
-     */
-    private boolean isInPlayBtnRect = false;
     /**
      * 播放按钮区域字体大小
      */
@@ -123,7 +112,13 @@ public class ManyLyricsView extends AbstractLrcView {
      * 暂停时用户翻阅歌词后，保持当前查看位置，不要滚回播放行。
      * 再次播放时再回到当前句。
      */
-    private boolean mHoldUserOffset = false;
+    private volatile boolean mHoldUserOffset = false;
+    /**
+     * 点播放按钮时，指示线落在一句的第几行折行上。
+     * 整句比视图高时，回位要对准这一行，不能拉回句首。
+     */
+    private volatile int mPinnedLineNum = -1;
+    private volatile int mPinnedSplitIndex = 0;
 
     /**
      * 颜色渐变梯度
@@ -148,7 +143,20 @@ public class ManyLyricsView extends AbstractLrcView {
     /**
      * 是否直接拦截
      */
-    private boolean mIsTouchIntercept = false;
+    private volatile boolean mIsTouchIntercept = false;
+    /**
+     * 手指已经松开，但还没回到播放行。这段时间不要跟着进度把画面拉走。
+     */
+    private volatile boolean mBrowsingLyrics = false;
+    /**
+     * 回到播放行的最晚时间。定时消息丢了就靠它兜底，避免字幕停在翻阅位置。
+     */
+    private volatile long mResumeNotBeforeMs = 0;
+    /**
+     * 已经有一次回位滚动在排队，别每帧再发一次把前一次取消掉。
+     */
+    private volatile boolean mRealignPosted = false;
+    private static final float REALIGN_THRESHOLD_PX = 40f;
 
     /**
      * 是否允许触摸
@@ -188,35 +196,69 @@ public class ManyLyricsView extends AbstractLrcView {
         public void handleMessage(Message msg) {
             switch (msg.what) {
                 case RESETLRCVIEW:
-                    if (mScroller.computeScrollOffset()) {
-                        // 发送还原
-                        mHandler.sendEmptyMessageDelayed(RESETLRCVIEW, mResetDuration);
-                    } else if (getLrcPlayerStatus() != LRCPLAYERSTATUS_PLAY) {
-                        // 没在播放：用户只是在翻看字幕，停在当前看到的位置。
-                        // 同时退出顶部模式，否则下一帧会从第一行重新画。
+                    if (mIsTouchIntercept) {
+                        // 手指又按上了，等这次松手重新计时
+                        break;
+                    }
+                    // computeScrollOffset() 在结束那一帧也会返回 true，而且 setFinalY 会把 finished 重新打开。
+                    // 用它判断“还在滑”会把回位一次次推迟，触摸标记清不掉，字幕就停在播放行上。
+                    if (!mScroller.isFinished()
+                            && SystemClock.uptimeMillis() < mResumeNotBeforeMs + 1500) {
+                        mHandler.sendEmptyMessageDelayed(RESETLRCVIEW, 100);
+                        break;
+                    }
+                    if (getLrcPlayerStatus() != LRCPLAYERSTATUS_PLAY) {
+                        // 没在播放：停在用户正在看的位置，下次播放再回到当前句
+                        mBrowsingLyrics = false;
+                        mResumeNotBeforeMs = 0;
                         mIsTouchIntercept = false;
                         mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
+                        mRealignPosted = false;
                         if (mTopAnchorInitialized) {
                             mIsTopMode = false;
                         }
                         mHoldUserOffset = true;
+                        mScroller.forceFinished(true);
                         invalidateView();
                     } else {
-                        mHoldUserOffset = false;
-                        mIsTouchIntercept = false;
-                        mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
-                        if (mTopAnchorInitialized) {
-                            mIsTopMode = false;
-                        }
-                        int lyricsLineNum = getLyricsLineNum();
-                        int deltaY = getLineAtHeightY(lyricsLineNum) - mScroller.getFinalY();
-                        mScroller.startScroll(0, mScroller.getFinalY(), 0, deltaY, mDuration);
-                        invalidateView();
+                        resumeFollowingPlayback();
                     }
                     break;
             }
         }
     };
+
+    /**
+     * 手动滑动结束后回到当前播放句，并让后续句子继续跟着走。
+     * 行号按播放时间现算，不用滑动开始时冻住的旧行号。
+     */
+    private void resumeFollowingPlayback() {
+        if (mIsTouchIntercept) {
+            // 手指还按着，这次回位让给松手后的那次
+            if (mBrowsingLyrics) {
+                scheduleResumeToPlayback();
+            }
+            return;
+        }
+        mBrowsingLyrics = false;
+        mHoldUserOffset = false;
+        mIsTouchIntercept = false;
+        mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
+        mResumeNotBeforeMs = 0;
+        mRealignPosted = false;
+        if (mTopAnchorInitialized) {
+            mIsTopMode = false;
+        }
+        mScroller.forceFinished(true);
+        updateViewLocked();
+        invalidateView();
+    }
+
+    private void scheduleResumeToPlayback() {
+        mResumeNotBeforeMs = SystemClock.uptimeMillis() + mResetDuration;
+        mHandler.removeMessages(RESETLRCVIEW);
+        mHandler.sendEmptyMessageDelayed(RESETLRCVIEW, mResetDuration);
+    }
 
     /**
      * 歌词快进事件
@@ -307,6 +349,7 @@ public class ManyLyricsView extends AbstractLrcView {
             float anchorOffset = centerY + firstLineHeightY - topBaseline;   // 让第0行落在顶部 baseline
             mOffsetY = anchorOffset;
             mScroller.setFinalY((int) mOffsetY);
+            mScroller.forceFinished(true);
             mTopAnchorInitialized = true;
         }
         drawManyLrcView(canvas);
@@ -357,7 +400,8 @@ public class ManyLyricsView extends AbstractLrcView {
                 && lrcLineInfos != null
                 && !lrcLineInfos.isEmpty()
                 && mTouchEventStatus == TOUCHEVENTSTATUS_INIT
-                && !mIsTouchIntercept) {
+                && !mIsTouchIntercept
+                && !mBrowsingLyrics) {
 
             float nextY = startBaseline;  // ★ 用修正后的起始 baseline
 
@@ -385,6 +429,8 @@ public class ManyLyricsView extends AbstractLrcView {
                 // mCentreY = centerY + curLineY - mOffsetY == curYFromTop
                 mOffsetY = centerY + curLineY - curYFromTop;
                 mScroller.setFinalY((int) mOffsetY);
+                // setFinalY 会把 finished 重新设成 false，不补上的话回位逻辑会以为还在滚动
+                mScroller.forceFinished(true);
             }
 
             // 顶部模式下通常不显示指示器
@@ -399,6 +445,11 @@ public class ManyLyricsView extends AbstractLrcView {
         if (lrcLineInfos == null || lrcLineInfos.isEmpty()) {
             return;
         }
+
+        // 浏览（拖动/翻阅）时，指示线对着的那一行整行高亮，替代原来的引导线。
+        // 锚定仍用播放行，保证拖动时行滚动连续、高亮行不漂移。
+        boolean browsing = mIsTouchIntercept || mBrowsingLyrics || mTouchEventStatus != TOUCHEVENTSTATUS_INIT;
+        IndicatorHit browseHit = browsing ? getIndicatorHit(mOffsetY) : null;
 
         // 边界检查：确保 lyricsLineNum 在有效范围内
         if (lyricsLineNum >= lrcLineInfos.size()) {
@@ -416,11 +467,15 @@ public class ManyLyricsView extends AbstractLrcView {
         if (splitLyricsLineInfos == null || splitLyricsLineInfos.isEmpty()) {
             return;
         }
+        // 浏览时播放行画成普通行，高亮让给指示线对着的那一行
+        int curSplitLineNum = browsing ? -1 : splitLyricsLineNum;
+        int curSplitWordIndex = browsing ? -2 : splitLyricsWordIndex;
+        float curWordHLTime = browsing ? -1 : lyricsWordHLTime;
         float lineBottomY = drawDownLyrics(
                 canvas, paint, paintHL,
                 splitLyricsLineInfos,
-                splitLyricsLineNum, splitLyricsWordIndex,
-                spaceLineHeight, lyricsWordHLTime,
+                curSplitLineNum, curSplitWordIndex,
+                spaceLineHeight, curWordHLTime,
                 mCentreY
         );
 
@@ -449,18 +504,24 @@ public class ManyLyricsView extends AbstractLrcView {
             lineTopY = drawUpExtraLyrics(canvas, extraLrcPaint, splits, i, 0, lineTopY);
         }
 
-        // 指示器与时间（原逻辑）
-        if (mIsTouchIntercept || mTouchEventStatus != TOUCHEVENTSTATUS_INIT) {
-            int scrollLrcLineNum = getScrollLrcLineNum(mOffsetY);
-            if (scrollLrcLineNum >= 0 && scrollLrcLineNum < lrcLineInfos.size()) {
-                LyricsLineInfo scrollLineInfo = lrcLineInfos.get(scrollLrcLineNum);
-                if (scrollLineInfo != null) {
-                    int startTime = scrollLineInfo.getStartTime();
-                    if (mIsDrawIndicator) drawIndicator(canvas, startTime);
-                    if (mOnIndicatorListener != null) {
-                        mOnIndicatorListener.indicatorVisibleToUser(true, startTime);
-                    }
+        // 浏览时把指示线对着的那一行整行高亮，画在最上面覆盖原本的普通绘制
+        if (browseHit != null) {
+            LyricsLineInfo browseInfo = lrcLineInfos.get(browseHit.lineNum);
+            if (browseInfo != null) {
+                List<LyricsLineInfo> browseSplits = browseInfo.getSplitLyricsLineInfos();
+                if (browseSplits != null && !browseSplits.isEmpty()) {
+                    float browseBaseline = centerY + getLineAtHeightY(browseHit.lineNum) - mOffsetY;
+                    drawDownLyrics(canvas, paint, paintHL, browseSplits,
+                            Integer.MAX_VALUE, -2, spaceLineHeight, -1, browseBaseline);
                 }
+            }
+        }
+
+        // 指示器与时间：浏览时只画时间（引导线、播放按钮已去掉）
+        if (browseHit != null) {
+            if (mIsDrawIndicator) drawIndicator(canvas, browseHit.startTime);
+            if (mOnIndicatorListener != null) {
+                mOnIndicatorListener.indicatorVisibleToUser(true, browseHit.startTime);
             }
         } else {
             if (mOnIndicatorListener != null) {
@@ -701,63 +762,16 @@ public class ManyLyricsView extends AbstractLrcView {
     }
 
     /**
-     * 绘画时间、播放按钮等
+     * 绘画时间（引导线与播放按钮已去掉，浏览时改为高亮当前行）
      *
      * @param canvas
      */
     private void drawIndicator(Canvas canvas, int startTime) {
         String timeString = TimeUtils.parseMMSSString(startTime);
         int textHeight = LyricsUtils.getTextHeight(mPaintIndicator);
-        float textWidth = LyricsUtils.getTextWidth(mPaintIndicator, timeString);
-        int padding = 10;
-        float textX = padding;
+        float textX = 10;
         float textY = (getHeight() + textHeight) / 2;
         canvas.drawText(timeString, textX, textY, mPaintIndicator);
-
-        mPaintPlay.setStyle(Paint.Style.STROKE);
-        // 圆形矩形
-        if (mPlayBtnRect == null)
-            mPlayBtnRect = new Rect();
-        // 圆半径
-        int circleR = mPlayRectSize;
-        int linePadding = padding * 2;
-        int rectR = getWidth() - linePadding;
-        int rectL = rectR - circleR * 2;
-        int rectT = getHeight() / 2;
-        int rectB = rectT + circleR * 2;
-        mPlayBtnRect.set(rectL - padding, rectT - padding, rectR + padding, rectB + padding);
-
-        // 画圆
-        int cx = rectL + (rectR - rectL) / 2;
-        int cy = rectT;
-        canvas.drawCircle(cx, cy, circleR, mPaintPlay);
-
-        // 画三角形
-        Path trianglePath = new Path();
-        float startX = cx + circleR / 2;
-        float startY = rectT;
-        trianglePath.moveTo(startX, startY);
-        float pleftX = startX - (float) circleR / 4 * 3;
-        float ptopY = startY - circleR * (float) Math.sqrt(3) / 4;
-        float pbomY = startY + circleR * (float) Math.sqrt(3) / 4;
-        trianglePath.lineTo(pleftX, ptopY);
-        trianglePath.lineTo(pleftX, pbomY);
-        trianglePath.close();
-        if (isInPlayBtnRect) {
-            mPaintPlay.setStyle(Paint.Style.FILL);
-        } else {
-            mPaintPlay.setStyle(Paint.Style.STROKE);
-        }
-        canvas.drawPath(trianglePath, mPaintPlay);
-
-        // 画线
-        int lineH = 2;
-        float lineY = (getHeight() - lineH) / 2;
-        float lineLeft = textX + textWidth + linePadding;
-        float lineR = rectL - linePadding;
-        LinearGradient linearGradientHL = new LinearGradient(lineLeft, lineY + lineH, lineR, lineY + lineH, new int[]{ColorUtils.parserColor(mPaintLineColor, 255), ColorUtils.parserColor(mPaintLineColor, 0), ColorUtils.parserColor(mPaintLineColor, 0), ColorUtils.parserColor(mPaintLineColor, 255)}, new float[]{0f, 0.2f, 0.8f, 1f}, Shader.TileMode.CLAMP);
-        mPaintLine.setShader(linearGradientHL);
-        canvas.drawRect(lineLeft, lineY, lineR, lineY + lineH, mPaintLine);
     }
 
     public void updateTopMode(boolean isTopMode) {
@@ -778,17 +792,22 @@ public class ManyLyricsView extends AbstractLrcView {
         Log.d("ManyLyricsView", "play called: progress=" + playProgress
                 + ", mIsTopMode=" + mIsTopMode + ", attached=" + isAttachedToWindow()
                 + ", visibility=" + getVisibility() + ", width=" + getWidth() + ", height=" + getHeight());
-        boolean holdUserOffset = mHoldUserOffset;
+        boolean resumeFromBrowse = mHoldUserOffset || mBrowsingLyrics;
         mHoldUserOffset = false;
+        mBrowsingLyrics = false;
+        mResumeNotBeforeMs = 0;
+        mHandler.removeMessages(RESETLRCVIEW);
+        if (!mIsTouchIntercept) {
+            mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
+        }
         // 顶部锚点未就绪时不强制退出顶部模式，避免首帧布局切换导致跳变
         if (mTopAnchorInitialized) {
             mIsTopMode = false;
         }
         super.play(playProgress);
-        // 暂停时翻到的位置，恢复播放后回到当前句
-        if (holdUserOffset && !mIsTouchIntercept && mTouchEventStatus == TOUCHEVENTSTATUS_INIT) {
-            int line = Math.max(0, getLyricsLineNum());
-            startLineScroll(getLineAtHeightY(line), mDuration, line, line);
+        // 翻阅时行号是冻住的，回到播放句交给下一次刷新按当前时间对齐，避免滚到旧行后又停住
+        if (resumeFromBrowse) {
+            mRealignPosted = false;
         }
     }
 
@@ -796,6 +815,14 @@ public class ManyLyricsView extends AbstractLrcView {
     public void seekto(int playProgress) {
         // 用户主动跳转（点歌词、拖进度）时跟着走，不再停在翻阅位置
         mHoldUserOffset = false;
+        mBrowsingLyrics = false;
+        mResumeNotBeforeMs = 0;
+        mIsTouchIntercept = false;
+        mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
+        mHandler.removeMessages(RESETLRCVIEW);
+        if (mTopAnchorInitialized) {
+            mIsTopMode = false;
+        }
         super.seekto(playProgress);
     }
 
@@ -805,58 +832,94 @@ public class ManyLyricsView extends AbstractLrcView {
      * @param playProgress
      */
     private void updateManyLrcView(long playProgress) {
+        // 回位消息丢了时，到点自己回到播放句，不一直停在翻阅位置
+        if (mBrowsingLyrics && !mIsTouchIntercept && mResumeNotBeforeMs > 0
+                && SystemClock.uptimeMillis() > mResumeNotBeforeMs + 1500) {
+            mResumeNotBeforeMs = 0;
+            post(() -> {
+                if (getLrcPlayerStatus() == LRCPLAYERSTATUS_PLAY) {
+                    resumeFollowingPlayback();
+                } else {
+                    mBrowsingLyrics = false;
+                    mHoldUserOffset = true;
+                    mIsTouchIntercept = false;
+                    mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
+                    if (mTopAnchorInitialized) {
+                        mIsTopMode = false;
+                    }
+                    invalidateView();
+                }
+            });
+            return;
+        }
         // 暂停翻阅中不跟随进度把画面拉走；正在触摸时同样保持原位
-        if (mIsTouchIntercept || mHoldUserOffset) return;
+        if (mIsTouchIntercept || mBrowsingLyrics) return;
+        if (mHoldUserOffset) {
+            if (getLrcPlayerStatus() != LRCPLAYERSTATUS_PLAY) return;
+            mHoldUserOffset = false;
+        }
         // 获取数据
         LyricsReader lyricsReader = getLyricsReader();
         TreeMap<Integer, LyricsLineInfo> lrcLineInfos = getLrcLineInfos();
         int lyricsLineNum = getLyricsLineNum();
+        if (lyricsReader == null || lrcLineInfos == null || lrcLineInfos.isEmpty()) {
+            return;
+        }
 
         // ---------- 顶部模式处理已移至 onDrawLrcView，这里只做滚动控制 ----------
 
         int newLyricsLineNum = LyricsUtils.getLineNumber(lyricsReader.getLyricsType(), lrcLineInfos, playProgress, lyricsReader.getPlayOffset());
         // 防止newLyricsLineNum为-1
         newLyricsLineNum = Math.max(0, newLyricsLineNum);
-
-        // ★ 关键：只要行号变化或者是初始状态（-1），就触发滚动
-        if (newLyricsLineNum != lyricsLineNum) {
-            if (mTouchEventStatus == TOUCHEVENTSTATUS_INIT && !mIsTopMode) {
-                // ★ 非顶部模式：计算滚动动画时长
-                final int lineJump = Math.abs(newLyricsLineNum - (lyricsLineNum < 0 ? 0 : lyricsLineNum));
-                final int duration;
-                if (lineJump <= 3) {
-                    // 正常逐行滚动：限制duration在合理范围内（最大1秒）
-                    int lineSizeNum = getLineSizeNum(newLyricsLineNum);
-                    duration = Math.min((int) (mDuration / mSpeed * lineSizeNum), 1000);
-                } else {
-                    // 大跳跃（快进/切歌等）：使用短动画，快速到位
-                    duration = 200;
-                }
-                final int targetY = getLineAtHeightY(newLyricsLineNum);
-                final int fromLine = lyricsLineNum;
-                final int toLine = newLyricsLineNum;
-
-                startLineScroll(targetY, duration, fromLine, toLine);
-            }
+        final int oldLine = lyricsLineNum;
+        final boolean lineChanged = newLyricsLineNum != oldLine;
+        if (lineChanged) {
             lyricsLineNum = newLyricsLineNum;
             setLyricsLineNum(lyricsLineNum);
         }
-
+        // 先算出当前折行，滚动目标才能对准正在唱的那一行，而不是整句的第一行
         updateSplitData(playProgress);
+
+        // 行号先改掉、滚动任务却被取消时，下一帧发现画面还停在旧位置就再滚一次。
+        // 只在空闲时补，避免每帧都把正在进行的动画取消掉。
+        if (mTouchEventStatus == TOUCHEVENTSTATUS_INIT && !mIsTopMode) {
+            final int targetY = getPlaybackScrollY(newLyricsLineNum);
+            final boolean idle = !mRealignPosted && mScroller.isFinished();
+            final boolean misaligned = Math.abs(mOffsetY - targetY) > REALIGN_THRESHOLD_PX;
+            if (lineChanged || (idle && misaligned)) {
+                final int lineJump = Math.abs(newLyricsLineNum - (oldLine < 0 ? 0 : oldLine));
+                final int duration;
+                if (lineJump > 3) {
+                    duration = 200;
+                } else if (lineJump > 0) {
+                    int lineSizeNum = getLineSizeNum(newLyricsLineNum);
+                    float speed = mSpeed > 0 ? mSpeed : 1f;
+                    duration = Math.min((int) (mDuration / speed * lineSizeNum), 1000);
+                } else {
+                    duration = mDuration;
+                }
+                startLineScroll(targetY, duration, oldLine, newLyricsLineNum);
+            }
+        }
     }
 
     private void startLineScroll(final int targetY, final int duration, final int fromLine, final int toLine) {
         final int token = ++mScrollAnimationToken;
-        post(() -> {
-            if (token != mScrollAnimationToken || mTouchEventStatus != TOUCHEVENTSTATUS_INIT || mIsTouchIntercept) {
+        mRealignPosted = true;
+        boolean posted = post(() -> {
+            if (token != mScrollAnimationToken) {
+                return;
+            }
+            mRealignPosted = false;
+            if (mTouchEventStatus != TOUCHEVENTSTATUS_INIT || mIsTouchIntercept || mBrowsingLyrics) {
                 return;
             }
             int currentY = getCurrentScrollY();
             int deltaY = targetY - currentY;
             if (Math.abs(deltaY) <= 1) {
-                mScroller.forceFinished(true);
                 mOffsetY = targetY;
                 mScroller.setFinalY(targetY);
+                mScroller.forceFinished(true);
                 invalidate();
                 return;
             }
@@ -869,6 +932,9 @@ public class ManyLyricsView extends AbstractLrcView {
             mScrollLogCounter = 0;
             postInvalidateOnAnimation();
         });
+        if (!posted) {
+            mRealignPosted = false;
+        }
     }
 
     private int getCurrentScrollY() {
@@ -911,16 +977,19 @@ public class ManyLyricsView extends AbstractLrcView {
         if (!mTouchAble || lrcStatus != AbstractLrcView.LRCSTATUS_LRC)
             return true;
         obtainVelocityTracker(event);
-        int actionId = event.getAction();
+        int actionId = event.getActionMasked();
         switch (actionId) {
             case MotionEvent.ACTION_DOWN:
                 mLastY = (int) event.getY();
                 mInterceptX = (int) event.getX();
                 mInterceptY = (int) event.getY();
                 mHandler.removeMessages(RESETLRCVIEW);
-                if (mPlayBtnRect != null && isPlayClick(event)) {
-                    isInPlayBtnRect = true;
-                    invalidateView();
+                mResumeNotBeforeMs = 0;
+                // 停掉仍在进行的 fling/滚动，并把位置同步到当前显示处，
+                // 否则点按（或接着拖）会落在动画移动过的旧位置
+                if (!mScroller.isFinished()) {
+                    mOffsetY = mScroller.getCurrY();
+                    mScroller.setFinalY((int) mOffsetY);
                 }
                 break;
             case MotionEvent.ACTION_MOVE:
@@ -930,6 +999,7 @@ public class ManyLyricsView extends AbstractLrcView {
                 int deltaY = mInterceptY - curY;
                 if (mIsTouchIntercept || (Math.abs(deltaY) > mTouchSlop && Math.abs(deltaX) < mTouchSlop)) {
                     mIsTouchIntercept = true;
+                    mBrowsingLyrics = true;
                     int dy = mLastY - curY;
                     // 创建阻尼效果
                     float finalY = mOffsetY + dy;
@@ -944,31 +1014,24 @@ public class ManyLyricsView extends AbstractLrcView {
                 break;
             case MotionEvent.ACTION_CANCEL:
             case MotionEvent.ACTION_UP:
-                if (isInPlayBtnRect) {
-                    mHandler.removeMessages(RESETLRCVIEW);
-                    int scrollLrcLineNum = getScrollLrcLineNum(mOffsetY);
-                    // 先复位触摸状态再回调：回调里的 seekto 会在子线程更新歌词行，
-                    // 若此时 mIsTouchIntercept 仍为 true，updateManyLrcView 会直接 return，跳转就丢了
+                if (actionId == MotionEvent.ACTION_UP && !mIsTouchIntercept) {
+                    // 纯点击（本次手势没拖动）：跳到手指点中的那一行。
+                    // 不要求 mTouchEventStatus == INIT：fling/越界回弹后状态还没复位时点按也要能跳。
+                    jumpToLineAt(event.getY());
+                } else if (mIsTouchIntercept || mBrowsingLyrics
+                        || mTouchEventStatus != TOUCHEVENTSTATUS_INIT) {
+                    // 手指已离开。先放开触摸标记，回位前用 mBrowsingLyrics 保住当前画面。
+                    // 只点了一下、没有滑动时不进这里，避免把正在跟随的字幕停住。
                     mIsTouchIntercept = false;
-                    mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
-                    isInPlayBtnRect = false;
-                    // 非播放状态下 seekto 不会退出顶部模式，视图仍从第一行画起，看不到跳转效果
-                    if (mTopAnchorInitialized) {
-                        mIsTopMode = false;
-                    }
-                    invalidateView();
-                    if (mOnLrcClickListener != null) {
-                        TreeMap<Integer, LyricsLineInfo> lrcLineInfos = getLrcLineInfos();
-                        LyricsLineInfo scrollLineInfo = lrcLineInfos == null ? null : lrcLineInfos.get(scrollLrcLineNum);
-                        if (scrollLineInfo != null) {
-                            mOnLrcClickListener.onLrcPlayClicked(scrollLineInfo.getStartTime() + 100);
-                        }
-                    }
-                } else {
+                    mBrowsingLyrics = true;
                     final VelocityTracker velocityTracker = mVelocityTracker;
-                    velocityTracker.computeCurrentVelocity(1000, mMaximumVelocity);
-                    int yVelocity = (int) velocityTracker.getYVelocity();
-                    int xVelocity = (int) velocityTracker.getXVelocity();
+                    int yVelocity = 0;
+                    int xVelocity = 0;
+                    if (velocityTracker != null) {
+                        velocityTracker.computeCurrentVelocity(1000, mMaximumVelocity);
+                        yVelocity = (int) velocityTracker.getYVelocity();
+                        xVelocity = (int) velocityTracker.getXVelocity();
+                    }
                     if (Math.abs(yVelocity) > mMinimumVelocity) {
                         int startX = 0;
                         int startY = mScroller.getFinalY();
@@ -977,20 +1040,16 @@ public class ManyLyricsView extends AbstractLrcView {
                         int minX = 0;
                         int maxX = 0;
                         TreeMap<Integer, LyricsLineInfo> lrcLineInfos = getLrcLineInfos();
-                        int lrcSumHeight = getLineAtHeightY(lrcLineInfos.size());
+                        int lrcSumHeight = lrcLineInfos == null ? 0 : getLineAtHeightY(lrcLineInfos.size());
                         int minY = -getHeight() / 4;
                         int maxY = lrcSumHeight + getHeight() / 4;
                         mScroller.fling(startX, startY, velocityX, velocityY, minX, maxX, minY, maxY);
                         invalidateView();
                         mTouchEventStatus = TOUCHEVENTSTATUS_FLINGSCROLL;
-                        mHandler.sendEmptyMessageDelayed(RESETLRCVIEW, mResetDuration);
-                    } else {
-                        if (mTouchEventStatus == TOUCHEVENTSTATUS_OVERSCROLL) {
-                            resetLrcView();
-                        } else {
-                            mHandler.sendEmptyMessageDelayed(RESETLRCVIEW, mResetDuration);
-                        }
+                    } else if (mTouchEventStatus == TOUCHEVENTSTATUS_OVERSCROLL) {
+                        resetLrcView();
                     }
+                    scheduleResumeToPlayback();
                 }
                 releaseVelocityTracker();
                 mLastY = 0;
@@ -1003,16 +1062,65 @@ public class ManyLyricsView extends AbstractLrcView {
     }
 
     /**
-     * 判断是否是播放按钮点击
+     * 点击歌词：跳到手指点中的那一行（按屏幕 Y 坐标定位歌词行）。
      *
-     * @param event
-     * @return
+     * @param tapY 松手时的屏幕 Y 坐标
      */
-    private boolean isPlayClick(MotionEvent event) {
-        if (mPlayBtnRect == null) return false;
-        int x = (int) event.getX();
-        int y = (int) event.getY();
-        return mPlayBtnRect.contains(x, y);
+    private void jumpToLineAt(float tapY) {
+        TreeMap<Integer, LyricsLineInfo> lrcLineInfos = getLrcLineInfos();
+        if (lrcLineInfos == null || lrcLineInfos.isEmpty()) {
+            return;
+        }
+        // 顶部模式下视图从第0行顶部往下排，非顶部模式下 mOffsetY 对应视图中心，
+        // 两种排布的「屏幕 Y → 数据高度偏移」换算不同，分别处理。
+        // 文字是画在基线（baseline）上方的，而 getIndicatorHit 的行高是从基线往下算，
+        // 所以换算时要补一行文字高度，否则点中的文字会落到上一行。
+        Paint paint = getPaint();
+        float textHeight = LyricsUtils.getTextHeight(paint);
+        float offsetY;
+        if (mIsTopMode
+                && getHeight() > 0
+                && mTouchEventStatus == TOUCHEVENTSTATUS_INIT
+                && !mIsTouchIntercept
+                && !mBrowsingLyrics) {
+            float spaceLineHeight = getSpaceLineHeight();
+            float lineHeight = textHeight + spaceLineHeight;
+            float startBaseline = Math.max(getPaddingTop() - paint.getFontMetrics().top, lineHeight);
+            offsetY = tapY - startBaseline + textHeight;
+        } else {
+            float hlTextHeight = LyricsUtils.getTextHeight(getPaintHL());
+            float centerY = (getHeight() + hlTextHeight) * 0.5f;
+            offsetY = mOffsetY + (tapY - centerY) + textHeight;
+        }
+        IndicatorHit hit = getIndicatorHit(offsetY);
+        if (hit == null) {
+            return;
+        }
+        if (hit.splitIndex > 0) {
+            mPinnedLineNum = hit.lineNum;
+            mPinnedSplitIndex = hit.splitIndex;
+        } else {
+            mPinnedLineNum = -1;
+            mPinnedSplitIndex = 0;
+        }
+        // 先复位触摸状态再回调：回调里的 seekto 会在子线程更新歌词行，
+        // 若此时 mIsTouchIntercept 仍为 true，updateManyLrcView 会直接 return，跳转就丢了
+        mHandler.removeMessages(RESETLRCVIEW);
+        mResumeNotBeforeMs = 0;
+        mBrowsingLyrics = false;
+        mHoldUserOffset = false;
+        mIsTouchIntercept = false;
+        mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
+        // 停掉仍在进行的 fling/回弹动画，否则跳转后画面会被旧动画继续拖动
+        mScroller.forceFinished(true);
+        // 非播放状态下 seekto 不会退出顶部模式，视图仍从第一行画起，看不到跳转效果
+        if (mTopAnchorInitialized) {
+            mIsTopMode = false;
+        }
+        invalidateView();
+        if (mOnLrcClickListener != null) {
+            mOnLrcClickListener.onLrcPlayClicked(hit.startTime + 100);
+        }
     }
 
     /**
@@ -1168,35 +1276,36 @@ public class ManyLyricsView extends AbstractLrcView {
     }
 
     /**
-     * 获取滑动的当前行
-     *
-     * @return
+     * 指示线当前对着的那一行（含折行）。时间用这一行自己的起点，
+     * 长句折成多行时不再一律跳回整句开头。
      */
-    private int getScrollLrcLineNum(float offsetY) {
-        // 获取数据
+    private IndicatorHit getIndicatorHit(float offsetY) {
         TreeMap<Integer, LyricsLineInfo> lrcLineInfos = getLrcLineInfos();
+        if (lrcLineInfos == null || lrcLineInfos.isEmpty()) return null;
         Paint paint = getPaint();
         Paint extraLrcPaint = getExtraLrcPaint();
-        float spaceLineHeight = getSpaceLineHeight();
+        float rowHeight = LyricsUtils.getTextHeight(paint) + getSpaceLineHeight();
+        if (rowHeight <= 0) rowHeight = 1;
         float extraLrcSpaceLineHeight = getExtraLrcSpaceLineHeight();
         int extraLrcStatus = getExtraLrcStatus();
         List<LyricsLineInfo> translateLrcLineInfos = getTranslateLrcLineInfos();
         List<LyricsLineInfo> transliterationLrcLineInfos = getTransliterationLrcLineInfos();
 
-        int scrollLrcLineNum = -1;
-        int lineHeight = 0;
+        float walked = 0;
+        IndicatorHit last = null;
         for (int i = 0; i < lrcLineInfos.size(); i++) {
             LyricsLineInfo lyricsLineInfo = lrcLineInfos.get(i);
             if (lyricsLineInfo == null) continue;
-            List<LyricsLineInfo> lyricsLineInfos = lyricsLineInfo.getSplitLyricsLineInfos();
-            if (lyricsLineInfos == null || lyricsLineInfos.isEmpty()) continue;
-            lineHeight += (LyricsUtils.getTextHeight(paint) + spaceLineHeight) * lyricsLineInfos.size();
+            List<LyricsLineInfo> splits = lyricsLineInfo.getSplitLyricsLineInfos();
+            if (splits == null || splits.isEmpty()) continue;
+            float mainHeight = rowHeight * splits.size();
+            float extraHeight = 0;
             if (extraLrcStatus == AbstractLrcView.EXTRALRCSTATUS_SHOWTRANSLATELRC) {
                 if (translateLrcLineInfos != null && i < translateLrcLineInfos.size()) {
                     LyricsLineInfo tLine = translateLrcLineInfos.get(i);
                     List<LyricsLineInfo> tempTranslateLrcLineInfos = tLine != null ? tLine.getSplitLyricsLineInfos() : null;
                     if (tempTranslateLrcLineInfos != null) {
-                        lineHeight += (LyricsUtils.getTextHeight(extraLrcPaint) + extraLrcSpaceLineHeight) * tempTranslateLrcLineInfos.size();
+                        extraHeight = (LyricsUtils.getTextHeight(extraLrcPaint) + extraLrcSpaceLineHeight) * tempTranslateLrcLineInfos.size();
                     }
                 }
             } else if (extraLrcStatus == AbstractLrcView.EXTRALRCSTATUS_SHOWTRANSLITERATIONLRC) {
@@ -1204,19 +1313,79 @@ public class ManyLyricsView extends AbstractLrcView {
                     LyricsLineInfo tLine = transliterationLrcLineInfos.get(i);
                     List<LyricsLineInfo> tempTransliterationLrcLineInfos = tLine != null ? tLine.getSplitLyricsLineInfos() : null;
                     if (tempTransliterationLrcLineInfos != null) {
-                        lineHeight += (LyricsUtils.getTextHeight(extraLrcPaint) + extraLrcSpaceLineHeight) * tempTransliterationLrcLineInfos.size();
+                        extraHeight = (LyricsUtils.getTextHeight(extraLrcPaint) + extraLrcSpaceLineHeight) * tempTransliterationLrcLineInfos.size();
                     }
                 }
             }
-            if (lineHeight > offsetY) {
-                scrollLrcLineNum = i;
-                break;
+            float end = walked + mainHeight + extraHeight;
+            int splitIndex = 0;
+            if (end > offsetY || i == lrcLineInfos.size() - 1) {
+                float into = offsetY - walked;
+                if (into < 0) into = 0;
+                splitIndex = (int) (into / rowHeight);
+                if (splitIndex >= splits.size()) splitIndex = splits.size() - 1;
+                if (splitIndex < 0) splitIndex = 0;
+                LyricsLineInfo split = splits.get(splitIndex);
+                int startTime = lyricsLineInfo.getStartTime();
+                if (split != null && (splitIndex == 0 || split.getStartTime() > startTime)) {
+                    startTime = split.getStartTime();
+                }
+                return new IndicatorHit(i, splitIndex, startTime);
             }
+            walked = end;
+            last = new IndicatorHit(i, Math.max(0, splits.size() - 1), lyricsLineInfo.getStartTime());
         }
-        if (scrollLrcLineNum == -1) {
-            scrollLrcLineNum = lrcLineInfos.size() - 1;
+        return last;
+    }
+
+    /**
+     * 播放跟随的滚动位置。整句比视图矮时仍对齐句首；
+     * 放不下时对准当前折行，点播放按钮后也停在指示线对着的那一行。
+     */
+    private int getPlaybackScrollY(int lineNum) {
+        if (lineNum < 0) lineNum = 0;
+        int lineStart = getLineAtHeightY(lineNum);
+        TreeMap<Integer, LyricsLineInfo> lines = getLrcLineInfos();
+        LyricsLineInfo line = lines == null ? null : lines.get(lineNum);
+        List<LyricsLineInfo> splits = line == null ? null : line.getSplitLyricsLineInfos();
+        int splitCount = splits == null ? 0 : splits.size();
+        int splitIndex = 0;
+        LyricsReader reader = getLyricsReader();
+        // 逐字歌词用播放时间定位折行，点下去之后会跟着唱词往下走。
+        // 普通 LRC 折行没有各自的时间，只能记住点击时指示线对着的那一行。
+        if (reader != null && reader.getLyricsType() == LyricsInfo.DYNAMIC && splitCount > 1) {
+            mPinnedLineNum = -1;
+            mPinnedSplitIndex = 0;
+            int dynamicSplit = getSplitLyricsLineNum();
+            if (dynamicSplit > 0 && dynamicSplit < splitCount) {
+                splitIndex = dynamicSplit;
+            }
+        } else if (mPinnedLineNum == lineNum && mPinnedSplitIndex > 0 && mPinnedSplitIndex < splitCount) {
+            splitIndex = mPinnedSplitIndex;
+        } else if (mPinnedLineNum != lineNum) {
+            mPinnedLineNum = -1;
+            mPinnedSplitIndex = 0;
         }
-        return scrollLrcLineNum;
+        if (splitIndex <= 0 || splitCount <= 1) return lineStart;
+        float rowHeight = LyricsUtils.getTextHeight(getPaint()) + getSpaceLineHeight();
+        int lineHeight = Math.round(rowHeight * splitCount);
+        if (getHeight() > 0 && lineHeight <= getHeight()) return lineStart;
+        int rowOffset = Math.round(splitIndex * rowHeight);
+        int maxOffset = Math.max(0, lineHeight - Math.max(getHeight(), 1) / 2);
+        if (rowOffset > maxOffset) rowOffset = maxOffset;
+        return lineStart + rowOffset;
+    }
+
+    private static final class IndicatorHit {
+        final int lineNum;
+        final int splitIndex;
+        final int startTime;
+
+        IndicatorHit(int lineNum, int splitIndex, int startTime) {
+            this.lineNum = lineNum;
+            this.splitIndex = splitIndex;
+            this.startTime = startTime;
+        }
     }
 
     /**
@@ -1281,6 +1450,9 @@ public class ManyLyricsView extends AbstractLrcView {
             invalidateView();
         } else if (mOffsetY > getBottomOverScrollHeightY()) {
             TreeMap<Integer, LyricsLineInfo> lrcLineInfos = getLrcLineInfos();
+            if (lrcLineInfos == null || lrcLineInfos.isEmpty()) {
+                return;
+            }
             int deltaY = getLineAtHeightY(lrcLineInfos.size() - 1) - mScroller.getFinalY();
             mScroller.startScroll(0, mScroller.getFinalY(), 0, deltaY, mDuration);
             invalidateView();
@@ -1326,12 +1498,18 @@ public class ManyLyricsView extends AbstractLrcView {
     public void initLrcData() {
         Log.d("ManyLyricsView", "initLrcData: reset mIsTopMode to true, attached=" + isAttachedToWindow());
         mScrollAnimationToken++;
-        mScroller.forceFinished(true);
+        mRealignPosted = false;
         mScroller.setFinalY(0);
+        mScroller.forceFinished(true);
         mOffsetY = 0;
         mCentreY = 0;
         mTouchEventStatus = TOUCHEVENTSTATUS_INIT;
         mHoldUserOffset = false;
+        mBrowsingLyrics = false;
+        mIsTouchIntercept = false;
+        mResumeNotBeforeMs = 0;
+        mPinnedLineNum = -1;
+        mPinnedSplitIndex = 0;
         mHandler.removeMessages(RESETLRCVIEW);
         setLyricsLineNum(0);
         mIsTopMode = true;  // ★ 开场启用顶部模式
@@ -1410,7 +1588,7 @@ public class ManyLyricsView extends AbstractLrcView {
      */
     private void resetScrollerFinalY() {
         mScrollAnimationToken++;
-        mScroller.forceFinished(true);
+        mRealignPosted = false;
         invalidateLineHeightCache();  // 字体/空行改变，缓存失效
         int lyricsLineNum = getLyricsLineNum();
         if (lyricsLineNum < 0) {
@@ -1419,6 +1597,7 @@ public class ManyLyricsView extends AbstractLrcView {
         // 字体大小、额外歌词显示或者空行大小改变，则对歌词的位置进行修改
         mOffsetY = getLineAtHeightY(lyricsLineNum);
         mScroller.setFinalY((int) mOffsetY);
+        mScroller.forceFinished(true);
     }
 
     /**
@@ -1558,7 +1737,6 @@ public class ManyLyricsView extends AbstractLrcView {
      * @param fontSize
      */
     public void setIndicatorFontSize(int fontSize) {
-        mPlayBtnRect = null;
         this.mPlayRectSize = fontSize;
         mPaintIndicator.setTextSize(mPlayRectSize);
         mPaintLine.setTextSize(mPlayRectSize);
